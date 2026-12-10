@@ -38,14 +38,15 @@ static size_t s_targetIdx = 0;
 static size_t s_playIdx = 0;
 static bool s_died = false;
 static bool s_won = false;
-static bool s_inStep = false;
-static bool s_pendingReset = false;
 static int s_simFrame = 0;
 static int s_framesSinceReset = 0;
 static int s_offset = 0;
 static int s_shift = 0;
 static int s_totalFrames = 0;
 static int s_shiftedCount = 0;
+
+static bool s_inStep = false;
+static bool s_pendingReset = false;
 
 // Checkpoint state
 static int s_cpFrame = 0;
@@ -112,7 +113,7 @@ class LatestClicksPopup : public Popup {
 protected:
     bool init() override {
         if (!Popup::init(380.f, 210.f)) return false;
-        this->setTitle("Latest Clicks Generator v2.1.3");
+        this->setTitle("Latest Clicks Generator v2.1.4");
 
         auto win = m_mainLayer->getContentSize();
         bool hasInput = (Mod::get()->getSaveDir() / "input.gdr2").exists();
@@ -172,6 +173,7 @@ protected:
         s_offset = 0;
         s_cpFrame = 0;
         s_cpPlayIdx = 0;
+        s_inStep = false;
         s_pendingReset = false;
 
         if (mode == SolverMode::ShiftMacro) {
@@ -199,16 +201,21 @@ protected:
 
         this->onClose(nullptr);
 
-        if (auto pl = PlayLayer::get()) {
-            if (auto pause = CCScene::get()->getChildByType<PauseLayer>(0)) {
-                pause->onResume(nullptr);
-            }
-            pl->removeAllCheckpoints();
-            if (!pl->m_isPracticeMode) {
-                pl->togglePracticeMode(true);
-            }
-            pl->resetLevelFromStart();
+        if (auto pause = CCScene::get()->getChildByType<PauseLayer>(0)) {
+            pause->onResume(nullptr);
         }
+
+        // Queue startup on next main-thread tick after PauseLayer cleanly unpauses PlayLayer
+        Loader::get()->queueInMainThread([]() {
+            if (auto pl = PlayLayer::get()) {
+                pl->removeAllCheckpoints();
+                if (!pl->m_isPracticeMode) {
+                    pl->togglePracticeMode(true);
+                } else {
+                    pl->resetLevel();
+                }
+            }
+        });
     }
 
     void onFromScratch(CCObject*) { this->launchSolver(SolverMode::FromScratch); }
@@ -226,14 +233,14 @@ public:
 class $modify(MyPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* p, GameObject* o) {
         PlayLayer::destroyPlayer(p, o);
-        if (s_state != TestState::Idle && p == m_player1 && s_framesSinceReset >= 20) {
+        if (s_state != TestState::Idle && p == m_player1 && s_framesSinceReset >= 15) {
             s_died = true;
         }
     }
 
     void levelComplete() {
         PlayLayer::levelComplete();
-        if (s_state != TestState::Idle && s_framesSinceReset >= 20) {
+        if (s_state != TestState::Idle) {
             s_won = true;
         }
     }
@@ -243,8 +250,8 @@ class $modify(MyPlayLayer, PlayLayer) {
         if (s_state != TestState::Idle) {
             s_died = false;
             s_won = false;
-            s_pendingReset = false;
             s_framesSinceReset = 0;
+            s_pendingReset = false;
             s_simFrame = s_cpFrame;
             s_playIdx = s_cpPlayIdx;
         }
@@ -253,19 +260,20 @@ class $modify(MyPlayLayer, PlayLayer) {
     void queueSafeReset() {
         if (s_pendingReset) return;
         s_pendingReset = true;
-        Loader::get()->queueInMainThread([this]() {
-            if (s_state != TestState::Idle && PlayLayer::get() == this) {
-                this->resetLevel();
+        Loader::get()->queueInMainThread([]() {
+            if (auto pl = PlayLayer::get()) {
+                if (s_state != TestState::Idle) {
+                    pl->resetLevel();
+                }
             }
         });
     }
 
     void saveCheckpointAtCurrentFrame() {
-        if (m_isPracticeMode && m_player1 && !m_player1->m_isDead) {
-            this->markCheckpoint();
-            s_cpFrame = s_simFrame;
-            s_cpPlayIdx = s_playIdx;
-        }
+        if (!m_isPracticeMode || !m_player1 || m_player1->m_isDead) return;
+        this->markCheckpoint();
+        s_cpFrame = s_simFrame;
+        s_cpPlayIdx = s_playIdx;
     }
 
     void finishAndSave(const std::string& summary) {
@@ -298,18 +306,25 @@ class $modify(MyPlayLayer, PlayLayer) {
     }
 
     void postUpdate(float dt) {
-        if (s_state == TestState::Idle || s_inStep || s_pendingReset) {
+        if (s_state == TestState::Idle || s_inStep) {
             PlayLayer::postUpdate(dt);
             return;
         }
 
+        if (s_pendingReset) {
+            return;
+        }
+
         s_inStep = true;
+
         float fps = s_bestReplay.framerate > 0.f ? s_bestReplay.framerate : 240.f;
         float fixedDt = 1.f / fps;
 
         for (int step = 0; step < 30; ++step) {
-            if (s_died || s_won || (m_player1 && m_player1->m_isDead && s_framesSinceReset >= 20)) {
-                s_died = true;
+            if (s_died || s_won || (m_player1 && m_player1->m_isDead)) {
+                if (m_player1 && m_player1->m_isDead && s_framesSinceReset >= 15) {
+                    s_died = true;
+                }
                 break;
             }
 
@@ -338,7 +353,7 @@ class $modify(MyPlayLayer, PlayLayer) {
                 }
             }
 
-            if (s_state == TestState::ScratchBacktracking && !s_died && !s_won && s_framesSinceReset >= 20) {
+            if (s_state == TestState::ScratchBacktracking && !s_died && !s_won) {
                 int releaseFrame = s_tryFrame + kHoldDurations[s_holdIdx];
                 if (s_simFrame > std::max(s_deathFrame + 90, releaseFrame + 20)) {
                     s_bestReplay = s_testReplay;
@@ -384,7 +399,7 @@ class $modify(MyPlayLayer, PlayLayer) {
                 }
 
                 if (s_tryFrame < s_cpFrame) {
-                    if (s_cpFrame > 0 && m_checkpointArray && m_checkpointArray->count() > 0) {
+                    if (s_cpFrame > 0) {
                         this->removeCheckpoint(true);
                         s_cpFrame = 0;
                         s_cpPlayIdx = 0;
@@ -467,6 +482,7 @@ class $modify(MyPauseLayer, PauseLayer) {
             s_state = TestState::Idle;
             s_mode = SolverMode::None;
             s_pendingReset = false;
+            s_inStep = false;
         }
 
         auto win = CCDirector::sharedDirector()->getWinSize();
