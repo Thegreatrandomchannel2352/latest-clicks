@@ -6,7 +6,7 @@
 using namespace geode::prelude;
 
 struct ShiftReplay : gdr::Replay<ShiftReplay, gdr::Input<>> {
-    ShiftReplay() : Replay("LatestClicks", "1.0") {}
+    ShiftReplay() : Replay("LatestClicks", 1) {}
 };
 
 enum class TestState {
@@ -54,7 +54,6 @@ class $modify(MyPlayLayer, PlayLayer) {
             return;
         }
 
-        // Run multiple physics steps per render frame to speed up testing
         for (int step = 0; step < 30; ++step) {
             PlayLayer::postUpdate(dt);
 
@@ -76,15 +75,12 @@ class $modify(MyPlayLayer, PlayLayer) {
 
         if (s_attemptFailed || s_attemptCompleted) {
             if (s_attemptCompleted) {
-                // Shift succeeded across the whole level; keep it and push +1 tick further
                 s_bestReplay = s_testReplay;
             } else {
-                // Crashed: revert target input to last surviving frame and move to next input
                 s_testReplay = s_bestReplay;
                 s_targetInputIdx++;
             }
 
-            // Advance past any inputs that cannot shift further without overlapping the next input
             while (s_targetInputIdx < s_bestReplay.inputs.size()) {
                 uint64_t nextLimit = UINT64_MAX;
                 for (size_t j = s_targetInputIdx + 1; j < s_bestReplay.inputs.size(); ++j) {
@@ -102,11 +98,10 @@ class $modify(MyPlayLayer, PlayLayer) {
             }
 
             if (s_targetInputIdx >= s_bestReplay.inputs.size()) {
-                // All inputs optimized! Export final replay
                 s_state = TestState::Idle;
                 auto outputPath = Mod::get()->getSaveDir() / "latest_clicks.gdr2";
                 auto outData = s_bestReplay.exportData();
-                if (outData) {
+                if (outData.isOk()) {
                     (void)file::writeBinary(outputPath, outData.unwrap());
                 }
                 FLAlertLayer::create(
@@ -117,7 +112,6 @@ class $modify(MyPlayLayer, PlayLayer) {
                 return;
             }
 
-            // Prepare next +1 tick shift test
             s_testReplay = s_bestReplay;
             s_testReplay.inputs[s_targetInputIdx].frame += 1;
             this->resetLevel();
@@ -157,7 +151,7 @@ class $modify(MyPauseLayer, PauseLayer) {
         }
 
         auto res = ShiftReplay::importData(readRes.unwrap());
-        if (!res) {
+        if (res.isErr()) {
             FLAlertLayer::create("Error", "Failed to parse input.gdr2.", "OK")->show();
             return;
         }
