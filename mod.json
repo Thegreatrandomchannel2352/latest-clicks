@@ -3,7 +3,7 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"version": "v1.0.0",
+	"version": "v1.0.1",
 	"id": "custom.latest_clicks",
 	"name": "Latest Clicks Generator",
 	"developer": "Custom",
