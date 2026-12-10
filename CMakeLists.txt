@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 project(LatestClicksGenerator VERSION 1.0.0)
@@ -22,6 +22,6 @@ FetchContent_Declare(
     GIT_TAG gdr2
 )
 FetchContent_MakeAvailable(gdr)
-target_link_libraries(${PROJECT_NAME} gdr)
+target_link_libraries(${PROJECT_NAME} libGDR)
 
 setup_geode_mod(${PROJECT_NAME})
