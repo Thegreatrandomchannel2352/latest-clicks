@@ -2,7 +2,6 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <gdr/gdr.hpp>
-#include <fstream>
 
 using namespace geode::prelude;
 
@@ -10,29 +9,118 @@ struct ShiftReplay : gdr::Replay<ShiftReplay, gdr::Input<>> {
     ShiftReplay() : Replay("LatestClicks", "1.0") {}
 };
 
-static bool s_testing = false;
-static bool s_died = false;
-static ShiftReplay s_replay;
-static size_t s_inputIndex = 0;
+enum class TestState {
+    Idle,
+    RunningAttempt
+};
+
+static TestState s_state = TestState::Idle;
+static ShiftReplay s_bestReplay;
+static ShiftReplay s_testReplay;
+static size_t s_targetInputIdx = 0;
+static size_t s_playbackIdx = 0;
+static bool s_attemptFailed = false;
+static bool s_attemptCompleted = false;
+static int s_lastFrame = 0;
 
 class $modify(MyPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         PlayLayer::destroyPlayer(player, object);
-        if (s_testing && player == m_player1) {
-            s_died = true;
+        if (s_state == TestState::RunningAttempt && player == m_player1) {
+            s_attemptFailed = true;
+        }
+    }
+
+    void levelComplete() {
+        PlayLayer::levelComplete();
+        if (s_state == TestState::RunningAttempt) {
+            s_attemptCompleted = true;
+        }
+    }
+
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        if (s_state == TestState::RunningAttempt) {
+            s_playbackIdx = 0;
+            s_attemptFailed = false;
+            s_attemptCompleted = false;
+            s_lastFrame = -1;
         }
     }
 
     void postUpdate(float dt) {
-        PlayLayer::postUpdate(dt);
-        if (!s_testing || s_replay.inputs.empty()) return;
+        if (s_state != TestState::RunningAttempt) {
+            PlayLayer::postUpdate(dt);
+            return;
+        }
 
-        int currentFrame = static_cast<int>(m_gameState.m_currentProgress);
-        while (s_inputIndex < s_replay.inputs.size() &&
-               s_replay.inputs[s_inputIndex].frame <= currentFrame) {
-            auto& inp = s_replay.inputs[s_inputIndex];
-            handleButton(inp.down, inp.button, !inp.player2);
-            s_inputIndex++;
+        // Run multiple physics steps per render frame to speed up testing
+        for (int step = 0; step < 30; ++step) {
+            PlayLayer::postUpdate(dt);
+
+            int currentFrame = static_cast<int>(m_gameState.m_currentProgress);
+            if (currentFrame != s_lastFrame) {
+                s_lastFrame = currentFrame;
+                while (s_playbackIdx < s_testReplay.inputs.size() &&
+                       s_testReplay.inputs[s_playbackIdx].frame <= currentFrame) {
+                    auto& inp = s_testReplay.inputs[s_playbackIdx];
+                    handleButton(inp.down, inp.button, !inp.player2);
+                    s_playbackIdx++;
+                }
+            }
+
+            if (s_attemptFailed || s_attemptCompleted) {
+                break;
+            }
+        }
+
+        if (s_attemptFailed || s_attemptCompleted) {
+            if (s_attemptCompleted) {
+                // Shift succeeded across the whole level; keep it and push +1 tick further
+                s_bestReplay = s_testReplay;
+            } else {
+                // Crashed: revert target input to last surviving frame and move to next input
+                s_testReplay = s_bestReplay;
+                s_targetInputIdx++;
+            }
+
+            // Advance past any inputs that cannot shift further without overlapping the next input
+            while (s_targetInputIdx < s_bestReplay.inputs.size()) {
+                uint64_t nextLimit = UINT64_MAX;
+                for (size_t j = s_targetInputIdx + 1; j < s_bestReplay.inputs.size(); ++j) {
+                    if (s_bestReplay.inputs[j].button == s_bestReplay.inputs[s_targetInputIdx].button &&
+                        s_bestReplay.inputs[j].player2 == s_bestReplay.inputs[s_targetInputIdx].player2) {
+                        nextLimit = s_bestReplay.inputs[j].frame;
+                        break;
+                    }
+                }
+
+                if (s_bestReplay.inputs[s_targetInputIdx].frame + 1 < nextLimit) {
+                    break;
+                }
+                s_targetInputIdx++;
+            }
+
+            if (s_targetInputIdx >= s_bestReplay.inputs.size()) {
+                // All inputs optimized! Export final replay
+                s_state = TestState::Idle;
+                auto outputPath = Mod::get()->getSaveDir() / "latest_clicks.gdr2";
+                auto outData = s_bestReplay.exportData();
+                if (outData) {
+                    (void)file::writeBinary(outputPath, outData.unwrap());
+                }
+                FLAlertLayer::create(
+                    "Latest Clicks Complete!",
+                    "Saved optimized macro to <cg>latest_clicks.gdr2</c>. Load it in Silicate!",
+                    "OK"
+                )->show();
+                return;
+            }
+
+            // Prepare next +1 tick shift test
+            s_testReplay = s_bestReplay;
+            s_testReplay.inputs[s_targetInputIdx].frame += 1;
+            this->resetLevel();
         }
     }
 };
@@ -57,9 +145,9 @@ class $modify(MyPauseLayer, PauseLayer) {
     void onShiftClicks(CCObject*) {
         auto saveDir = Mod::get()->getSaveDir();
         auto inputPath = saveDir / "input.gdr2";
-        auto outputPath = saveDir / "latest_clicks.gdr2";
 
-        if (!std::filesystem::exists(inputPath)) {
+        auto readRes = file::readBinary(inputPath);
+        if (!readRes) {
             FLAlertLayer::create(
                 "Missing Replay",
                 "Put a working macro named <cy>input.gdr2</c> inside:\n" + inputPath.string(),
@@ -68,34 +156,26 @@ class $modify(MyPauseLayer, PauseLayer) {
             return;
         }
 
-        std::ifstream inFile(inputPath, std::ios::binary);
-        std::vector<uint8_t> data(
-            (std::istreambuf_iterator<char>(inFile)),
-            std::istreambuf_iterator<char>()
-        );
-
-        auto res = ShiftReplay::importData(data);
+        auto res = ShiftReplay::importData(readRes.unwrap());
         if (!res) {
             FLAlertLayer::create("Error", "Failed to parse input.gdr2.", "OK")->show();
             return;
         }
 
-        s_replay = res.unwrap();
-        for (auto& inp : s_replay.inputs) {
-            inp.frame += 1;
+        s_bestReplay = res.unwrap();
+        if (s_bestReplay.inputs.empty()) {
+            FLAlertLayer::create("Error", "input.gdr2 has no inputs.", "OK")->show();
+            return;
         }
 
-        auto outData = s_replay.exportData();
-        if (outData) {
-            std::ofstream outFile(outputPath, std::ios::binary);
-            auto bytes = outData.unwrap();
-            outFile.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        }
+        s_targetInputIdx = 0;
+        s_testReplay = s_bestReplay;
+        s_testReplay.inputs[0].frame += 1;
+        s_state = TestState::RunningAttempt;
 
-        FLAlertLayer::create(
-            "Done!",
-            "Saved shifted macro to <cg>latest_clicks.gdr2</c>. Load it in XDbot or Eclipse to test!",
-            "OK"
-        )->show();
+        if (auto pl = PlayLayer::get()) {
+            this->onResume(nullptr);
+            pl->resetLevel();
+        }
     }
 };
