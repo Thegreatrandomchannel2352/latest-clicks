@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/ui/Popup.hpp>
 #include <gdr/gdr.hpp>
 
 using namespace geode::prelude;
@@ -22,6 +23,110 @@ static size_t s_playbackIdx = 0;
 static bool s_attemptFailed = false;
 static bool s_attemptCompleted = false;
 static int s_lastFrame = 0;
+
+class LatestClicksPopup : public Popup<> {
+protected:
+    CCLabelBMFont* m_statusLabel = nullptr;
+
+    bool setup() override {
+        this->setTitle("Latest Clicks Generator");
+
+        auto winSize = m_mainLayer->getContentSize();
+        auto saveDir = Mod::get()->getSaveDir();
+        auto inputPath = saveDir / "input.gdr2";
+
+        bool hasInput = asp::fs::exists(inputPath);
+        std::string statusText = hasInput
+            ? "Found input.gdr2! Ready to generate."
+            : "Place input.gdr2 in the mod folder first.";
+
+        m_statusLabel = CCLabelBMFont::create(statusText.c_str(), "bigFont.fnt");
+        m_statusLabel->setScale(0.42f);
+        m_statusLabel->setPosition({ winSize.width / 2.f, winSize.height / 2.f + 22.f });
+        m_mainLayer->addChild(m_statusLabel);
+
+        auto hintLabel = CCLabelBMFont::create(
+            "Outputs latest_clicks.gdr2 for Silicate", "goldFont.fnt"
+        );
+        hintLabel->setScale(0.45f);
+        hintLabel->setPosition({ winSize.width / 2.f, winSize.height / 2.f - 2.f });
+        m_mainLayer->addChild(hintLabel);
+
+        auto btnMenu = CCMenu::create();
+        btnMenu->setPosition({ winSize.width / 2.f, 45.f });
+        m_mainLayer->addChild(btnMenu);
+
+        auto folderSpr = ButtonSprite::create("Open Folder", "goldFont.fnt", "GJ_button_04.png", 0.8f);
+        auto folderBtn = CCMenuItemSpriteExtra::create(
+            folderSpr, this, menu_selector(LatestClicksPopup::onOpenFolder)
+        );
+        folderBtn->setPosition({ -85.f, 0.f });
+        btnMenu->addChild(folderBtn);
+
+        auto runSpr = ButtonSprite::create("Start Shift", "goldFont.fnt", "GJ_button_01.png", 0.8f);
+        auto runBtn = CCMenuItemSpriteExtra::create(
+            runSpr, this, menu_selector(LatestClicksPopup::onStartShift)
+        );
+        runBtn->setPosition({ 85.f, 0.f });
+        btnMenu->addChild(runBtn);
+
+        return true;
+    }
+
+    void onOpenFolder(CCObject*) {
+        file::openFolder(Mod::get()->getSaveDir());
+    }
+
+    void onStartShift(CCObject*) {
+        auto inputPath = Mod::get()->getSaveDir() / "input.gdr2";
+        auto readRes = file::readBinary(inputPath);
+        if (!readRes) {
+            FLAlertLayer::create(
+                "Missing Replay",
+                "Put a working Silicate replay named <cy>input.gdr2</c> in the mod folder first!",
+                "OK"
+            )->show();
+            return;
+        }
+
+        auto res = ShiftReplay::importData(readRes.unwrap());
+        if (res.isErr()) {
+            FLAlertLayer::create("Error", "Failed to parse input.gdr2.", "OK")->show();
+            return;
+        }
+
+        s_bestReplay = res.unwrap();
+        if (s_bestReplay.inputs.empty()) {
+            FLAlertLayer::create("Error", "input.gdr2 has no inputs.", "OK")->show();
+            return;
+        }
+
+        s_targetInputIdx = 0;
+        s_testReplay = s_bestReplay;
+        s_testReplay.inputs[0].frame += 1;
+        s_state = TestState::RunningAttempt;
+
+        this->onClose(nullptr);
+
+        if (auto pl = PlayLayer::get()) {
+            if (auto pause = CCScene::get()->getChildByType<PauseLayer>(0)) {
+                pause->onResume(nullptr);
+            }
+            pl->resetLevel();
+        }
+    }
+
+public:
+    static LatestClicksPopup* create() {
+        auto ret = new LatestClicksPopup();
+        if (ret && ret->initAnchored(340.f, 180.f)) {
+            ret->autorelease();
+            return ret;
+        }
+        CC_SAFE_DELETE(ret);
+        return nullptr;
+    }
+};
 
 class $modify(MyPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* player, GameObject* object) {
@@ -123,53 +228,21 @@ class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
 
-        auto menu = this->getChildByID("left-button-menu");
+        auto menu = this->getChildByID("right-button-menu");
         if (!menu) return;
 
         auto spr = CircleButtonSprite::createWithSpriteFrameName(
-            "GJ_playBtn2_001.png", 1.f, CircleBaseColor::Green, CircleBaseSize::Small
+            "GJ_timeIcon_001.png", 1.f, CircleBaseColor::Pink, CircleBaseSize::Small
         );
         auto btn = CCMenuItemSpriteExtra::create(
-            spr, this, menu_selector(MyPauseLayer::onShiftClicks)
+            spr, this, menu_selector(MyPauseLayer::onOpenLatestClicks)
         );
+        btn->setID("latest-clicks-btn"_spr);
         menu->addChild(btn);
         menu->updateLayout();
     }
 
-    void onShiftClicks(CCObject*) {
-        auto saveDir = Mod::get()->getSaveDir();
-        auto inputPath = saveDir / "input.gdr2";
-
-        auto readRes = file::readBinary(inputPath);
-        if (!readRes) {
-            FLAlertLayer::create(
-                "Missing Replay",
-                "Put a working macro named <cy>input.gdr2</c> inside:\n" + inputPath.string(),
-                "OK"
-            )->show();
-            return;
-        }
-
-        auto res = ShiftReplay::importData(readRes.unwrap());
-        if (res.isErr()) {
-            FLAlertLayer::create("Error", "Failed to parse input.gdr2.", "OK")->show();
-            return;
-        }
-
-        s_bestReplay = res.unwrap();
-        if (s_bestReplay.inputs.empty()) {
-            FLAlertLayer::create("Error", "input.gdr2 has no inputs.", "OK")->show();
-            return;
-        }
-
-        s_targetInputIdx = 0;
-        s_testReplay = s_bestReplay;
-        s_testReplay.inputs[0].frame += 1;
-        s_state = TestState::RunningAttempt;
-
-        if (auto pl = PlayLayer::get()) {
-            this->onResume(nullptr);
-            pl->resetLevel();
-        }
+    void onOpenLatestClicks(CCObject*) {
+        LatestClicksPopup::create()->show();
     }
 };
