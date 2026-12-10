@@ -24,7 +24,7 @@ enum class TestState {
     Calibrating,
     PushingForward,
     WalkingBackward,
-    ScratchStep,
+    ScratchStepAndPractice,
     ScratchSolveHold,
     ScratchSolveRelease
 };
@@ -41,21 +41,21 @@ static size_t s_playIdx = 0;
 static bool s_died = false;
 static bool s_won = false;
 static int s_simFrame = 0;
-static int s_framesSinceReset = 0;
 static int s_offset = 0;
 static int s_shift = 0;
 static int s_totalFrames = 0;
 static int s_shiftedCount = 0;
+static int s_framesSinceReset = 0;
 static bool s_inStep = false;
 static bool s_pendingReset = false;
 
-// Practice checkpoint tracking
+// Practice checkpoint state
 static int s_cpFrame = 0;
 static size_t s_cpPlayIdx = 0;
 
-// From-Scratch Hold -> Release solver state
+// From-scratch solver state
 static int s_deathFrame = 0;
-static int s_holdStartFrame = 0;
+static int s_holdFrame = 0;
 static int s_releaseFrame = 0;
 
 static ShiftReplay makeShiftCandidate(const ShiftReplay& base, size_t idx, int shift) {
@@ -95,11 +95,20 @@ static int maxShiftFor(const ShiftReplay& base, size_t idx) {
     return 480;
 }
 
-static ShiftReplay makeHoldReleaseCandidate(const ShiftReplay& base, int holdFrame, int releaseFrame) {
+static ShiftReplay makeHoldCandidate(const ShiftReplay& base, int holdFrame) {
     ShiftReplay c = base;
     uint64_t hF = static_cast<uint64_t>(std::max(0, holdFrame));
-    uint64_t rF = static_cast<uint64_t>(std::max(holdFrame + 1, releaseFrame));
     c.inputs.push_back(gdr::Input<>(hF, 1, false, true));
+    std::sort(c.inputs.begin(), c.inputs.end(), [](const auto& a, const auto& b) {
+        if (a.frame != b.frame) return a.frame < b.frame;
+        return a.down && !b.down;
+    });
+    return c;
+}
+
+static ShiftReplay makeHoldAndReleaseCandidate(const ShiftReplay& base, int holdFrame, int releaseFrame) {
+    ShiftReplay c = makeHoldCandidate(base, holdFrame);
+    uint64_t rF = static_cast<uint64_t>(std::max(holdFrame + 1, releaseFrame));
     c.inputs.push_back(gdr::Input<>(rF, 1, false, false));
     std::sort(c.inputs.begin(), c.inputs.end(), [](const auto& a, const auto& b) {
         if (a.frame != b.frame) return a.frame < b.frame;
@@ -108,23 +117,11 @@ static ShiftReplay makeHoldReleaseCandidate(const ShiftReplay& base, int holdFra
     return c;
 }
 
-static void queueSafeReset() {
-    if (s_pendingReset) return;
-    s_pendingReset = true;
-    Loader::get()->queueInMainThread([] {
-        s_pendingReset = false;
-        if (s_state == TestState::Idle) return;
-        if (auto pl = PlayLayer::get()) {
-            pl->resetLevel();
-        }
-    });
-}
-
 class LatestClicksPopup : public Popup {
 protected:
     bool init() override {
         if (!Popup::init(380.f, 210.f)) return false;
-        this->setTitle("Latest Clicks Generator v2.3.1");
+        this->setTitle("Latest Clicks Generator v2.3.2");
 
         auto win = m_mainLayer->getContentSize();
         bool hasInput = (Mod::get()->getSaveDir() / "input.gdr2").exists();
@@ -138,37 +135,34 @@ protected:
         m_mainLayer->addChild(status);
 
         auto desc = CCLabelBMFont::create(
-            "Priority: 1. Step  2. Practice  3. Hold -> Release",
+            "Priority: 1. Step -> 2. Practice -> 3. Hold/Release",
             "goldFont.fnt"
         );
         desc->setScale(0.42f);
         desc->setPosition({ win.width / 2.f, win.height - 82.f });
         m_mainLayer->addChild(desc);
 
-        auto menu = CCMenu::create();
-        menu->setPosition({ win.width / 2.f, 58.f });
-        m_mainLayer->addChild(menu);
-
+        // Use Popup's built-in m_buttonMenu (priority -500) so clicks are never blocked!
         auto scratchBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("From Scratch", "goldFont.fnt", "GJ_button_01.png", 0.8f),
             this, menu_selector(LatestClicksPopup::onFromScratch)
         );
-        scratchBtn->setPosition({ -90.f, 22.f });
-        menu->addChild(scratchBtn);
+        scratchBtn->setPosition({ win.width / 2.f - 90.f, 80.f });
+        m_buttonMenu->addChild(scratchBtn);
 
         auto shiftBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Shift Macro", "goldFont.fnt", "GJ_button_02.png", 0.8f),
             this, menu_selector(LatestClicksPopup::onShiftMacro)
         );
-        shiftBtn->setPosition({ 90.f, 22.f });
-        menu->addChild(shiftBtn);
+        shiftBtn->setPosition({ win.width / 2.f + 90.f, 80.f });
+        m_buttonMenu->addChild(shiftBtn);
 
         auto folderBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Open Folder", "goldFont.fnt", "GJ_button_04.png", 0.75f),
             this, menu_selector(LatestClicksPopup::onOpenFolder)
         );
-        folderBtn->setPosition({ 0.f, -26.f });
-        menu->addChild(folderBtn);
+        folderBtn->setPosition({ win.width / 2.f, 32.f });
+        m_buttonMenu->addChild(folderBtn);
 
         return true;
     }
@@ -184,6 +178,7 @@ protected:
         s_offset = 0;
         s_cpFrame = 0;
         s_cpPlayIdx = 0;
+        s_framesSinceReset = 0;
         s_pendingReset = false;
 
         if (mode == SolverMode::ShiftMacro) {
@@ -206,7 +201,7 @@ protected:
             s_bestReplay = ShiftReplay();
             s_bestReplay.framerate = 240.f;
             s_testReplay = s_bestReplay;
-            s_state = TestState::ScratchStep;
+            s_state = TestState::ScratchStepAndPractice;
         }
 
         auto pausePtr = s_activePauseLayer;
@@ -217,7 +212,7 @@ protected:
             pausePtr->onResume(nullptr);
         }
 
-        Loader::get()->queueInMainThread([] {
+        Loader::get()->queueInMainThread([]() {
             if (auto pl = PlayLayer::get()) {
                 if (!pl->m_isPracticeMode) {
                     pl->togglePracticeMode(true);
@@ -245,7 +240,7 @@ public:
 class $modify(MyPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* p, GameObject* o) {
         PlayLayer::destroyPlayer(p, o);
-        if (s_state != TestState::Idle && p == m_player1 && s_framesSinceReset >= 15) {
+        if (s_state != TestState::Idle && p == m_player1 && s_framesSinceReset >= 12) {
             s_died = true;
         }
     }
@@ -268,11 +263,25 @@ class $modify(MyPlayLayer, PlayLayer) {
         }
     }
 
+    void queueSafeReset() {
+        if (s_pendingReset) return;
+        s_pendingReset = true;
+        Loader::get()->queueInMainThread([]() {
+            s_pendingReset = false;
+            if (s_state != TestState::Idle) {
+                if (auto pl = PlayLayer::get()) {
+                    pl->resetLevel();
+                }
+            }
+        });
+    }
+
     void dropPracticeCheckpoint() {
-        if (!m_isPracticeMode || !m_player1 || m_player1->m_isDead) return;
-        this->markCheckpoint();
-        s_cpFrame = s_simFrame;
-        s_cpPlayIdx = s_playIdx;
+        if (m_isPracticeMode && m_player1 && !m_player1->m_isDead) {
+            this->markCheckpoint();
+            s_cpFrame = s_simFrame;
+            s_cpPlayIdx = s_playIdx;
+        }
     }
 
     void finishAndSave(const std::string& summary) {
@@ -301,7 +310,7 @@ class $modify(MyPlayLayer, PlayLayer) {
         s_shift = 1;
         s_state = TestState::PushingForward;
         s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
-        queueSafeReset();
+        this->queueSafeReset();
     }
 
     void update(float dt) {
@@ -314,9 +323,7 @@ class $modify(MyPlayLayer, PlayLayer) {
         float fps = s_bestReplay.framerate > 0.f ? s_bestReplay.framerate : 240.f;
         float fixedDt = 1.f / fps;
 
-        for (int step = 0; step < 20; ++step) {
-            if (s_died || s_won || (m_player1 && m_player1->m_isDead)) break;
-
+        for (int step = 0; step < 30; ++step) {
             int effFrame = s_simFrame + s_offset;
             while (s_playIdx < s_testReplay.inputs.size() &&
                    static_cast<int64_t>(s_testReplay.inputs[s_playIdx].frame) <= effFrame) {
@@ -328,76 +335,82 @@ class $modify(MyPlayLayer, PlayLayer) {
             s_simFrame++;
             s_framesSinceReset++;
 
-            if (s_state == TestState::ScratchStep && !s_died && !s_won) {
-                if (s_simFrame - s_cpFrame >= 180 && s_framesSinceReset >= 30) {
+            if (s_died || s_won || (m_player1 && m_player1->m_isDead)) {
+                s_died = !s_won;
+                break;
+            }
+
+            // Priority 2 (Practice): drop periodic checkpoints while stepping safely
+            if (s_state == TestState::ScratchStepAndPractice && s_framesSinceReset > 20) {
+                if (s_simFrame - s_cpFrame >= 180) {
                     this->dropPracticeCheckpoint();
                 }
             }
 
             if ((s_state == TestState::PushingForward || s_state == TestState::WalkingBackward) &&
-                !s_died && !s_won && s_targetIdx < s_testReplay.inputs.size()) {
+                s_targetIdx < s_testReplay.inputs.size()) {
                 int targetFrame = static_cast<int>(s_testReplay.inputs[s_targetIdx].frame) - s_offset;
-                if (s_simFrame < targetFrame - 30 && s_simFrame - s_cpFrame >= 120 && s_framesSinceReset >= 30) {
+                if (s_simFrame < targetFrame - 30 && s_simFrame - s_cpFrame >= 120) {
                     this->dropPracticeCheckpoint();
                 }
             }
 
-            if (s_state == TestState::ScratchSolveHold && !s_died && !s_won) {
-                if (s_simFrame > s_deathFrame + 40) {
-                    s_releaseFrame = s_holdStartFrame + 2;
-                    s_state = TestState::ScratchSolveRelease;
-                    s_testReplay = makeHoldReleaseCandidate(s_bestReplay, s_holdStartFrame, s_releaseFrame);
-                    queueSafeReset();
-                    break;
-                }
+            // Priority 3a (Hold solved): survived past previous crash -> lock Hold, checkpoint, solve Release next
+            if (s_state == TestState::ScratchSolveHold && s_simFrame > s_deathFrame + 45) {
+                s_bestReplay = s_testReplay;
+                s_shiftedCount++;
+                this->dropPracticeCheckpoint();
+                s_releaseFrame = s_holdFrame + 2;
+                s_state = TestState::ScratchSolveRelease;
+                s_testReplay = makeHoldAndReleaseCandidate(s_bestReplay, s_holdFrame, s_releaseFrame);
+                this->queueSafeReset();
+                s_inStep = false;
+                return;
             }
 
-            if (s_state == TestState::ScratchSolveRelease && !s_died && !s_won) {
-                if (s_simFrame > std::max(s_deathFrame + 75, s_releaseFrame + 20)) {
-                    s_bestReplay = s_testReplay;
-                    s_shiftedCount++;
-                    this->dropPracticeCheckpoint();
-                    s_state = TestState::ScratchStep;
-                    break;
-                }
+            // Priority 3b (Release solved): survived holding until s_releaseFrame -> lock Release, checkpoint, resume Step!
+            if (s_state == TestState::ScratchSolveRelease && s_simFrame > s_releaseFrame + 45) {
+                s_bestReplay = s_testReplay;
+                s_shiftedCount++;
+                this->dropPracticeCheckpoint();
+                s_state = TestState::ScratchStepAndPractice;
+                break;
             }
-
-            if (s_died || s_won) break;
         }
 
         s_inStep = false;
 
         if (!s_died && !s_won) return;
 
-        // --- MODE A: FROM SCRATCH (1. STEP -> 2. PRACTICE -> 3. HOLD -> RELEASE) ---
+        // --- FROM SCRATCH PRIORITY HANDLER ---
         if (s_mode == SolverMode::FromScratch) {
             if (s_won) {
                 this->finishAndSave(fmt::format(
-                    "Generated <cg>From-Scratch</c> route with <cy>{}</c> latest hold/releases!\nSaved <cg>latest_clicks.gdr2</c>.",
+                    "Generated <cg>From-Scratch</c> route with <cy>{}</c> latest actions!\nSaved <cg>latest_clicks.gdr2</c>.",
                     s_shiftedCount
                 ));
                 return;
             }
 
-            if (s_state == TestState::ScratchStep) {
+            if (s_state == TestState::ScratchStepAndPractice) {
                 s_deathFrame = s_simFrame;
-                s_holdStartFrame = std::max(s_cpFrame, s_deathFrame - 1);
+                s_holdFrame = std::max(s_cpFrame, s_deathFrame - 1);
                 s_state = TestState::ScratchSolveHold;
-                s_testReplay = makeHoldReleaseCandidate(s_bestReplay, s_holdStartFrame, s_holdStartFrame + 120);
-                queueSafeReset();
+                s_testReplay = makeHoldCandidate(s_bestReplay, s_holdFrame);
+                this->queueSafeReset();
                 return;
             }
 
             if (s_state == TestState::ScratchSolveHold) {
-                s_holdStartFrame--;
-                if (s_holdStartFrame < s_cpFrame) {
-                    if (m_checkpointArray && m_checkpointArray->count() > 0 && s_cpFrame > 0) {
+                s_holdFrame--;
+                if (s_holdFrame < s_cpFrame) {
+                    if (m_checkpointArray && m_checkpointArray->count() > 0) {
                         this->removeCheckpoint(true);
                         s_cpFrame = 0;
                         s_cpPlayIdx = 0;
                         s_testReplay = s_bestReplay;
-                        s_state = TestState::ScratchStep;
-                        queueSafeReset();
+                        s_state = TestState::ScratchStepAndPractice;
+                        this->queueSafeReset();
                         return;
                     }
                     this->finishAndSave(fmt::format(
@@ -406,34 +419,25 @@ class $modify(MyPlayLayer, PlayLayer) {
                     ));
                     return;
                 }
-                s_testReplay = makeHoldReleaseCandidate(s_bestReplay, s_holdStartFrame, s_holdStartFrame + 120);
-                queueSafeReset();
+                s_testReplay = makeHoldCandidate(s_bestReplay, s_holdFrame);
+                this->queueSafeReset();
                 return;
             }
 
             if (s_state == TestState::ScratchSolveRelease) {
                 s_releaseFrame += 4;
-                if (s_releaseFrame > s_holdStartFrame + 240) {
-                    s_holdStartFrame--;
-                    if (s_holdStartFrame < s_cpFrame) {
-                        this->finishAndSave(fmt::format(
-                            "Stopped at frame {} with <cy>{}</c> actions saved to <cg>latest_clicks.gdr2</c>.",
-                            s_deathFrame, s_shiftedCount
-                        ));
-                        return;
-                    }
-                    s_state = TestState::ScratchSolveHold;
-                    s_testReplay = makeHoldReleaseCandidate(s_bestReplay, s_holdStartFrame, s_holdStartFrame + 120);
-                    queueSafeReset();
+                if (s_releaseFrame > s_holdFrame + 360) {
+                    s_state = TestState::ScratchStepAndPractice;
+                    this->queueSafeReset();
                     return;
                 }
-                s_testReplay = makeHoldReleaseCandidate(s_bestReplay, s_holdStartFrame, s_releaseFrame);
-                queueSafeReset();
+                s_testReplay = makeHoldAndReleaseCandidate(s_bestReplay, s_holdFrame, s_releaseFrame);
+                this->queueSafeReset();
                 return;
             }
         }
 
-        // --- MODE B: SHIFT MACRO ---
+        // --- SHIFT MACRO MODE ---
         if (s_state == TestState::Calibrating) {
             if (s_won) {
                 s_targetIdx = static_cast<size_t>(-1);
@@ -445,7 +449,7 @@ class $modify(MyPlayLayer, PlayLayer) {
                     FLAlertLayer::create("Sync Error", "Baseline input.gdr2 failed! Turn OFF Mega Hack Replay playback.", "OK")->show();
                     return;
                 }
-                queueSafeReset();
+                this->queueSafeReset();
             }
             return;
         }
@@ -455,7 +459,7 @@ class $modify(MyPlayLayer, PlayLayer) {
             if (s_won && s_shift < maxS) {
                 s_shift = std::min(maxS, s_shift + 2);
                 s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
-                queueSafeReset();
+                this->queueSafeReset();
                 return;
             }
             if (s_won) {
@@ -467,7 +471,7 @@ class $modify(MyPlayLayer, PlayLayer) {
                 s_state = TestState::WalkingBackward;
                 if (--s_shift <= 0) { this->advanceShiftInput(); return; }
                 s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
-                queueSafeReset();
+                this->queueSafeReset();
             }
             return;
         }
@@ -481,7 +485,7 @@ class $modify(MyPlayLayer, PlayLayer) {
             } else {
                 if (--s_shift <= 0) { this->advanceShiftInput(); return; }
                 s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
-                queueSafeReset();
+                this->queueSafeReset();
             }
         }
     }
