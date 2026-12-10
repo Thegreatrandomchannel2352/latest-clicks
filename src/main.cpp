@@ -44,7 +44,6 @@ static int s_offset = 0;
 static int s_shift = 0;
 static int s_totalFrames = 0;
 static int s_shiftedCount = 0;
-
 static bool s_inStep = false;
 static bool s_pendingReset = false;
 
@@ -113,7 +112,7 @@ class LatestClicksPopup : public Popup {
 protected:
     bool init() override {
         if (!Popup::init(380.f, 210.f)) return false;
-        this->setTitle("Latest Clicks Generator v2.1.4");
+        this->setTitle("Latest Clicks Generator v2.2");
 
         auto win = m_mainLayer->getContentSize();
         bool hasInput = (Mod::get()->getSaveDir() / "input.gdr2").exists();
@@ -127,10 +126,10 @@ protected:
         m_mainLayer->addChild(status);
 
         auto desc = CCLabelBMFont::create(
-            "Uses Practice Checkpoints to spam & backtrack fast!",
+            "Turn on Practice Mode first for fast checkpoint solving!",
             "goldFont.fnt"
         );
-        desc->setScale(0.42f);
+        desc->setScale(0.40f);
         desc->setPosition({ win.width / 2.f, win.height - 82.f });
         m_mainLayer->addChild(desc);
 
@@ -167,13 +166,16 @@ protected:
     }
 
     void launchSolver(SolverMode mode) {
-        s_mode = mode;
         s_totalFrames = 0;
         s_shiftedCount = 0;
         s_offset = 0;
         s_cpFrame = 0;
         s_cpPlayIdx = 0;
-        s_inStep = false;
+        s_playIdx = 0;
+        s_simFrame = 0;
+        s_framesSinceReset = 0;
+        s_died = false;
+        s_won = false;
         s_pendingReset = false;
 
         if (mode == SolverMode::ShiftMacro) {
@@ -191,11 +193,13 @@ protected:
             s_testReplay = s_bestReplay;
             s_targetIdx = 0;
             s_shift = 0;
+            s_mode = SolverMode::ShiftMacro;
             s_state = TestState::Calibrating;
         } else {
             s_bestReplay = ShiftReplay();
             s_bestReplay.framerate = 240.f;
             s_testReplay = s_bestReplay;
+            s_mode = SolverMode::FromScratch;
             s_state = TestState::ScratchCoasting;
         }
 
@@ -205,15 +209,13 @@ protected:
             pause->onResume(nullptr);
         }
 
-        // Queue startup on next main-thread tick after PauseLayer cleanly unpauses PlayLayer
+        // Wait a tiny beat after unpausing so PlayLayer finishes resuming cleanly before resetting to frame 0
         Loader::get()->queueInMainThread([]() {
             if (auto pl = PlayLayer::get()) {
                 pl->removeAllCheckpoints();
-                if (!pl->m_isPracticeMode) {
-                    pl->togglePracticeMode(true);
-                } else {
-                    pl->resetLevel();
-                }
+                s_cpFrame = 0;
+                s_cpPlayIdx = 0;
+                pl->resetLevel();
             }
         });
     }
@@ -233,7 +235,7 @@ public:
 class $modify(MyPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* p, GameObject* o) {
         PlayLayer::destroyPlayer(p, o);
-        if (s_state != TestState::Idle && p == m_player1 && s_framesSinceReset >= 15) {
+        if (s_state != TestState::Idle && p == m_player1 && s_framesSinceReset >= 12) {
             s_died = true;
         }
     }
@@ -250,8 +252,8 @@ class $modify(MyPlayLayer, PlayLayer) {
         if (s_state != TestState::Idle) {
             s_died = false;
             s_won = false;
-            s_framesSinceReset = 0;
             s_pendingReset = false;
+            s_framesSinceReset = 0;
             s_simFrame = s_cpFrame;
             s_playIdx = s_cpPlayIdx;
         }
@@ -266,11 +268,13 @@ class $modify(MyPlayLayer, PlayLayer) {
                     pl->resetLevel();
                 }
             }
+            s_pendingReset = false;
         });
     }
 
     void saveCheckpointAtCurrentFrame() {
-        if (!m_isPracticeMode || !m_player1 || m_player1->m_isDead) return;
+        if (!m_isPracticeMode) return;
+        if (m_player1 && m_player1->m_isDead) return;
         this->markCheckpoint();
         s_cpFrame = s_simFrame;
         s_cpPlayIdx = s_playIdx;
@@ -305,26 +309,19 @@ class $modify(MyPlayLayer, PlayLayer) {
         this->queueSafeReset();
     }
 
-    void postUpdate(float dt) {
-        if (s_state == TestState::Idle || s_inStep) {
-            PlayLayer::postUpdate(dt);
-            return;
-        }
-
-        if (s_pendingReset) {
+    // Hook PlayLayer::update (NOT postUpdate!) so GD advances full player physics and movement
+    void update(float dt) {
+        if (s_state == TestState::Idle || s_inStep || s_pendingReset || m_isPaused) {
+            PlayLayer::update(dt);
             return;
         }
 
         s_inStep = true;
-
         float fps = s_bestReplay.framerate > 0.f ? s_bestReplay.framerate : 240.f;
         float fixedDt = 1.f / fps;
 
-        for (int step = 0; step < 30; ++step) {
+        for (int step = 0; step < 24; ++step) {
             if (s_died || s_won || (m_player1 && m_player1->m_isDead)) {
-                if (m_player1 && m_player1->m_isDead && s_framesSinceReset >= 15) {
-                    s_died = true;
-                }
                 break;
             }
 
@@ -335,18 +332,19 @@ class $modify(MyPlayLayer, PlayLayer) {
                 handleButton(inp.down, inp.button, !inp.player2);
             }
 
-            PlayLayer::postUpdate(fixedDt);
+            PlayLayer::update(fixedDt);
             s_simFrame++;
             s_framesSinceReset++;
 
-            if (s_state == TestState::ScratchCoasting && !s_died && !s_won && s_framesSinceReset >= 30) {
+            // Drop periodic checkpoints when Practice Mode is active
+            if (m_isPracticeMode && s_state == TestState::ScratchCoasting && !s_died && !s_won && s_framesSinceReset > 30) {
                 if (s_simFrame - s_cpFrame >= 240) {
                     this->saveCheckpointAtCurrentFrame();
                 }
             }
 
-            if ((s_state == TestState::PushingForward || s_state == TestState::WalkingBackward) &&
-                !s_died && !s_won && s_framesSinceReset >= 30 && s_targetIdx < s_testReplay.inputs.size()) {
+            if (m_isPracticeMode && (s_state == TestState::PushingForward || s_state == TestState::WalkingBackward) &&
+                !s_died && !s_won && s_targetIdx < s_testReplay.inputs.size()) {
                 int targetFrame = static_cast<int>(s_testReplay.inputs[s_targetIdx].frame) - s_offset;
                 if (s_simFrame < targetFrame - 30 && s_simFrame - s_cpFrame >= 120) {
                     this->saveCheckpointAtCurrentFrame();
@@ -399,7 +397,7 @@ class $modify(MyPlayLayer, PlayLayer) {
                 }
 
                 if (s_tryFrame < s_cpFrame) {
-                    if (s_cpFrame > 0) {
+                    if (s_cpFrame > 0 && m_isPracticeMode) {
                         this->removeCheckpoint(true);
                         s_cpFrame = 0;
                         s_cpPlayIdx = 0;
@@ -430,6 +428,7 @@ class $modify(MyPlayLayer, PlayLayer) {
                 s_offset = (s_offset == 0) ? 1 : (s_offset > 0 ? -s_offset : -s_offset + 1);
                 if (std::abs(s_offset) > 10) {
                     s_state = TestState::Idle;
+                    s_mode = SolverMode::None;
                     FLAlertLayer::create("Sync Error", "Baseline input.gdr2 failed! Turn OFF Mega Hack Replay playback.", "OK")->show();
                     return;
                 }
@@ -482,7 +481,6 @@ class $modify(MyPauseLayer, PauseLayer) {
             s_state = TestState::Idle;
             s_mode = SolverMode::None;
             s_pendingReset = false;
-            s_inStep = false;
         }
 
         auto win = CCDirector::sharedDirector()->getWinSize();
