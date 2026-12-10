@@ -37,7 +37,7 @@ protected:
         auto saveDir = Mod::get()->getSaveDir();
         auto inputPath = saveDir / "input.gdr2";
 
-        bool hasInput = asp::fs::exists(inputPath);
+        bool hasInput = inputPath.exists();
         std::string statusText = hasInput
             ? "Found input.gdr2! Ready to generate."
             : "Place input.gdr2 in the mod folder first.";
