@@ -4,354 +4,405 @@
 #include <Geode/ui/Popup.hpp>
 #include <gdr/gdr.hpp>
 #include <cmath>
+#include <vector>
+#include <array>
 
 using namespace geode::prelude;
 
 struct ShiftReplay : gdr::Replay<ShiftReplay, gdr::Input<>> {
-    ShiftReplay() : Replay("LatestClicks", 1) {}
+    ShiftReplay() : Replay("LatestClicks", 2) {}
 };
 
-enum class TestState {
-    Idle,
+enum class SolverMode {
+    None,
+    ShiftMacro,
+    FromScratch
+};
+
+enum class ShiftPhase {
     Calibrating,
     PushingForward,
     WalkingBackward
 };
 
-static TestState s_state = TestState::Idle;
+enum class ScratchPhase {
+    CoastingToDeath,
+    SearchingClick
+};
+
+static SolverMode s_mode = SolverMode::None;
+
+// Shared simulation state
 static ShiftReplay s_bestReplay;
 static ShiftReplay s_testReplay;
-static size_t s_targetInputIdx = 0;
-static size_t s_playbackIdx = 0;
-static bool s_attemptFailed = false;
-static bool s_attemptCompleted = false;
+static size_t s_playIdx = 0;
+static bool s_died = false;
+static bool s_won = false;
 static int s_simFrame = 0;
-static int s_frameOffset = 0;
-static int s_currentShiftAmount = 0;
-static int s_totalShiftedFrames = 0;
-static int s_shiftedInputsCount = 0;
+static int s_deathFrame = 0;
 
-static ShiftReplay buildShiftedCandidate(const ShiftReplay& base, size_t idx, int shift) {
-    ShiftReplay candidate = base;
-    if (idx >= candidate.inputs.size() || shift <= 0) return candidate;
+// ShiftMacro state
+static ShiftPhase s_shiftPhase = ShiftPhase::Calibrating;
+static size_t s_targetIdx = 0;
+static int s_offset = 0;
+static int s_shift = 0;
+static int s_totalFrames = 0;
+static int s_shiftedCount = 0;
 
-    auto& target = candidate.inputs[idx];
-    target.frame += static_cast<uint64_t>(shift);
+// FromScratch state
+static ScratchPhase s_scratchPhase = ScratchPhase::CoastingToDeath;
+static int s_lastDeathFrame = 0;
+static int s_candidateClickFrame = 0;
+static size_t s_holdIdx = 0;
+static int s_lastSafeFrame = 0;
+static constexpr std::array<int, 5> kHoldDurations = { 2, 12, 30, 70, 140 };
 
-    if (target.down) {
-        for (size_t j = idx + 1; j < candidate.inputs.size(); ++j) {
-            if (!candidate.inputs[j].down &&
-                candidate.inputs[j].button == target.button &&
-                candidate.inputs[j].player2 == target.player2) {
-                candidate.inputs[j].frame += static_cast<uint64_t>(shift);
+static ShiftReplay makeShiftCandidate(const ShiftReplay& base, size_t idx, int shift) {
+    ShiftReplay c = base;
+    if (idx >= c.inputs.size() || shift <= 0) return c;
+    auto& t = c.inputs[idx];
+    t.frame += static_cast<uint64_t>(shift);
+    if (t.down) {
+        for (size_t j = idx + 1; j < c.inputs.size(); ++j) {
+            if (!c.inputs[j].down && c.inputs[j].button == t.button && c.inputs[j].player2 == t.player2) {
+                c.inputs[j].frame += static_cast<uint64_t>(shift);
                 break;
             }
         }
     }
-    return candidate;
+    return c;
 }
 
-static int getMaxAllowedShift(const ShiftReplay& base, size_t idx) {
+static int maxShiftFor(const ShiftReplay& base, size_t idx) {
     if (idx >= base.inputs.size()) return 0;
-    const auto& target = base.inputs[idx];
-
-    if (target.down) {
-        size_t relIdx = SIZE_MAX;
+    const auto& t = base.inputs[idx];
+    size_t checkFrom = idx;
+    if (t.down) {
         for (size_t j = idx + 1; j < base.inputs.size(); ++j) {
-            if (!base.inputs[j].down &&
-                base.inputs[j].button == target.button &&
-                base.inputs[j].player2 == target.player2) {
-                relIdx = j;
+            if (!base.inputs[j].down && base.inputs[j].button == t.button && base.inputs[j].player2 == t.player2) {
+                checkFrom = j;
                 break;
             }
         }
-        if (relIdx != SIZE_MAX) {
-            for (size_t k = relIdx + 1; k < base.inputs.size(); ++k) {
-                if (base.inputs[k].button == target.button &&
-                    base.inputs[k].player2 == target.player2) {
-                    int gap = static_cast<int>(base.inputs[k].frame) - static_cast<int>(base.inputs[relIdx].frame) - 1;
-                    return std::max(0, std::min(gap, 480));
-                }
-            }
-        }
-        return 480;
-    } else {
-        for (size_t j = idx + 1; j < base.inputs.size(); ++j) {
-            if (base.inputs[j].button == target.button &&
-                base.inputs[j].player2 == target.player2) {
-                int gap = static_cast<int>(base.inputs[j].frame) - static_cast<int>(target.frame) - 1;
-                return std::max(0, std::min(gap, 480));
-            }
-        }
-        return 480;
     }
+    for (size_t k = checkFrom + 1; k < base.inputs.size(); ++k) {
+        if (base.inputs[k].button == t.button && base.inputs[k].player2 == t.player2) {
+            int gap = static_cast<int>(base.inputs[k].frame) - static_cast<int>(base.inputs[checkFrom].frame) - 1;
+            return std::max(0, std::min(gap, 480));
+        }
+    }
+    return 480;
+}
+
+static ShiftReplay makeScratchCandidate(const ShiftReplay& base, int pressFrame, int holdFrames) {
+    ShiftReplay c = base;
+    uint64_t pFrame = static_cast<uint64_t>(std::max(0, pressFrame));
+    uint64_t rFrame = pFrame + static_cast<uint64_t>(holdFrames);
+    c.inputs.push_back(gdr::Input<>(pFrame, 1, false, true));
+    c.inputs.push_back(gdr::Input<>(rFrame, 1, false, false));
+    return c;
+}
+
+static void exportAndNotify(const ShiftReplay& replay, const std::string& summary) {
+    auto out = replay.exportData();
+    if (out.isOk()) {
+        (void)file::writeBinary(Mod::get()->getSaveDir() / "latest_clicks.gdr2", out.unwrap());
+    }
+    FLAlertLayer::create("Latest Clicks Complete!", summary, "OK")->show();
 }
 
 class LatestClicksPopup : public Popup {
 protected:
-    CCLabelBMFont* m_statusLabel = nullptr;
-
     bool init() override {
-        if (!Popup::init(340.f, 180.f)) return false;
+        if (!Popup::init(380.f, 200.f)) return false;
+        this->setTitle("Latest Clicks Generator v2.0");
 
-        this->setTitle("Latest Clicks Generator");
-
-        auto winSize = m_mainLayer->getContentSize();
-        auto saveDir = Mod::get()->getSaveDir();
-        auto inputPath = saveDir / "input.gdr2";
-
-        bool hasInput = inputPath.exists();
-        std::string statusText = hasInput
-            ? "Found input.gdr2! Ready to generate."
-            : "Place input.gdr2 in the mod folder first.";
-
-        m_statusLabel = CCLabelBMFont::create(statusText.c_str(), "bigFont.fnt");
-        m_statusLabel->setScale(0.42f);
-        m_statusLabel->setPosition({ winSize.width / 2.f, winSize.height / 2.f + 22.f });
-        m_mainLayer->addChild(m_statusLabel);
-
-        auto hintLabel = CCLabelBMFont::create(
-            "Outputs latest_clicks.gdr2 for Mega Hack", "goldFont.fnt"
+        auto win = m_mainLayer->getContentSize();
+        bool hasInput = (Mod::get()->getSaveDir() / "input.gdr2").exists();
+        auto status = CCLabelBMFont::create(
+            hasInput ? "input.gdr2 detected (Shift Macro ready)" : "No input.gdr2 (From Scratch ready)",
+            "bigFont.fnt"
         );
-        hintLabel->setScale(0.45f);
-        hintLabel->setPosition({ winSize.width / 2.f, winSize.height / 2.f - 2.f });
-        m_mainLayer->addChild(hintLabel);
+        status->setScale(0.38f);
+        status->setPosition({ win.width / 2.f, win.height / 2.f + 30.f });
+        m_mainLayer->addChild(status);
 
-        auto btnMenu = CCMenu::create();
-        btnMenu->setPosition({ winSize.width / 2.f, 45.f });
-        m_mainLayer->addChild(btnMenu);
-
-        auto folderSpr = ButtonSprite::create("Open Folder", "goldFont.fnt", "GJ_button_04.png", 0.8f);
-        auto folderBtn = CCMenuItemSpriteExtra::create(
-            folderSpr, this, menu_selector(LatestClicksPopup::onOpenFolder)
+        auto hint = CCLabelBMFont::create(
+            "From Scratch: finds swag routes with no macro\nShift Macro: delays input.gdr2 clicks & releases",
+            "goldFont.fnt"
         );
-        folderBtn->setPosition({ -85.f, 0.f });
-        btnMenu->addChild(folderBtn);
+        hint->setScale(0.40f);
+        hint->setAlignment(kCCTextAlignmentCenter);
+        hint->setPosition({ win.width / 2.f, win.height / 2.f - 2.f });
+        m_mainLayer->addChild(hint);
 
-        auto runSpr = ButtonSprite::create("Start Shift", "goldFont.fnt", "GJ_button_01.png", 0.8f);
-        auto runBtn = CCMenuItemSpriteExtra::create(
-            runSpr, this, menu_selector(LatestClicksPopup::onStartShift)
+        auto menu = CCMenu::create();
+        menu->setPosition({ win.width / 2.f, 42.f });
+        m_mainLayer->addChild(menu);
+
+        auto fBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Folder", "goldFont.fnt", "GJ_button_04.png", 0.75f),
+            this, menu_selector(LatestClicksPopup::onOpenFolder)
         );
-        runBtn->setPosition({ 85.f, 0.f });
-        btnMenu->addChild(runBtn);
+        fBtn->setPosition({ -115.f, 0.f });
+        menu->addChild(fBtn);
+
+        auto sBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Shift Macro", "goldFont.fnt", "GJ_button_01.png", 0.75f),
+            this, menu_selector(LatestClicksPopup::onStartShift)
+        );
+        sBtn->setPosition({ 0.f, 0.f });
+        menu->addChild(sBtn);
+
+        auto gBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("From Scratch", "goldFont.fnt", "GJ_button_02.png", 0.75f),
+            this, menu_selector(LatestClicksPopup::onStartScratch)
+        );
+        gBtn->setPosition({ 115.f, 0.f });
+        menu->addChild(gBtn);
 
         return true;
     }
 
-    void onOpenFolder(CCObject*) {
-        file::openFolder(Mod::get()->getSaveDir());
+    void onOpenFolder(CCObject*) { file::openFolder(Mod::get()->getSaveDir()); }
+
+    void resumeAndReset() {
+        this->onClose(nullptr);
+        if (auto pl = PlayLayer::get()) {
+            if (auto pause = CCScene::get()->getChildByType<PauseLayer>(0)) pause->onResume(nullptr);
+            pl->resetLevel();
+        }
     }
 
     void onStartShift(CCObject*) {
-        auto inputPath = Mod::get()->getSaveDir() / "input.gdr2";
-        auto readRes = file::readBinary(inputPath);
+        auto readRes = file::readBinary(Mod::get()->getSaveDir() / "input.gdr2");
         if (!readRes) {
-            FLAlertLayer::create(
-                "Missing Replay",
-                "Put a working Mega Hack replay named <cy>input.gdr2</c> in the mod folder first!",
-                "OK"
-            )->show();
+            FLAlertLayer::create("Missing Replay", "Put <cy>input.gdr2</c> in the mod folder first!", "OK")->show();
             return;
         }
-
         auto res = ShiftReplay::importData(readRes.unwrap());
-        if (res.isErr()) {
-            FLAlertLayer::create("Error", "Failed to parse input.gdr2.", "OK")->show();
+        if (res.isErr() || res.unwrap().inputs.empty()) {
+            FLAlertLayer::create("Error", "Invalid or empty input.gdr2.", "OK")->show();
             return;
         }
-
         s_bestReplay = res.unwrap();
-        if (s_bestReplay.inputs.empty()) {
-            FLAlertLayer::create("Error", "input.gdr2 has no inputs.", "OK")->show();
-            return;
-        }
-
-        s_targetInputIdx = 0;
-        s_totalShiftedFrames = 0;
-        s_shiftedInputsCount = 0;
-        s_currentShiftAmount = 0;
-        s_frameOffset = 0;
+        s_targetIdx = 0;
+        s_totalFrames = 0;
+        s_shiftedCount = 0;
+        s_shift = 0;
+        s_offset = 0;
         s_testReplay = s_bestReplay;
-        s_state = TestState::Calibrating;
+        s_shiftPhase = ShiftPhase::Calibrating;
+        s_mode = SolverMode::ShiftMacro;
+        this->resumeAndReset();
+    }
 
-        this->onClose(nullptr);
-
-        if (auto pl = PlayLayer::get()) {
-            if (auto pause = CCScene::get()->getChildByType<PauseLayer>(0)) {
-                pause->onResume(nullptr);
-            }
-            pl->resetLevel();
-        }
+    void onStartScratch(CCObject*) {
+        s_bestReplay = ShiftReplay();
+        s_bestReplay.framerate = 240.f;
+        s_testReplay = s_bestReplay;
+        s_lastSafeFrame = 0;
+        s_lastDeathFrame = 0;
+        s_scratchPhase = ScratchPhase::CoastingToDeath;
+        s_mode = SolverMode::FromScratch;
+        this->resumeAndReset();
     }
 
 public:
     static LatestClicksPopup* create() {
         auto ret = new LatestClicksPopup();
-        if (ret && ret->init()) {
-            ret->autorelease();
-            return ret;
-        }
+        if (ret && ret->init()) { ret->autorelease(); return ret; }
         CC_SAFE_DELETE(ret);
         return nullptr;
     }
 };
 
 class $modify(MyPlayLayer, PlayLayer) {
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        PlayLayer::destroyPlayer(player, object);
-        if (s_state != TestState::Idle && player == m_player1) {
-            s_attemptFailed = true;
+    void destroyPlayer(PlayerObject* p, GameObject* o) {
+        PlayLayer::destroyPlayer(p, o);
+        if (s_mode != SolverMode::None && p == m_player1 && !s_died) {
+            s_died = true;
+            s_deathFrame = s_simFrame;
         }
     }
 
     void levelComplete() {
         PlayLayer::levelComplete();
-        if (s_state != TestState::Idle) {
-            s_attemptCompleted = true;
-        }
+        if (s_mode != SolverMode::None) s_won = true;
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
-        if (s_state != TestState::Idle) {
-            s_playbackIdx = 0;
-            s_attemptFailed = false;
-            s_attemptCompleted = false;
+        if (s_mode != SolverMode::None) {
+            s_playIdx = 0;
+            s_died = false;
+            s_won = false;
             s_simFrame = 0;
+            s_deathFrame = 0;
         }
     }
 
-    void advanceToNextInput() {
-        s_targetInputIdx++;
-        while (s_targetInputIdx < s_bestReplay.inputs.size() &&
-               getMaxAllowedShift(s_bestReplay, s_targetInputIdx) <= 0) {
-            s_targetInputIdx++;
+    void nextShiftInput() {
+        s_targetIdx++;
+        while (s_targetIdx < s_bestReplay.inputs.size() && maxShiftFor(s_bestReplay, s_targetIdx) <= 0) {
+            s_targetIdx++;
         }
-
-        if (s_targetInputIdx >= s_bestReplay.inputs.size()) {
-            s_state = TestState::Idle;
-            auto outputPath = Mod::get()->getSaveDir() / "latest_clicks.gdr2";
-            auto outData = s_bestReplay.exportData();
-            if (outData.isOk()) {
-                (void)file::writeBinary(outputPath, outData.unwrap());
-            }
-            FLAlertLayer::create(
-                "Latest Clicks Complete!",
-                fmt::format(
-                    "Shifted <cy>{}</c> actions by <cg>+{}</c> total frames!\nSaved to <cg>latest_clicks.gdr2</c>.",
-                    s_shiftedInputsCount,
-                    s_totalShiftedFrames
-                ),
-                "OK"
-            )->show();
+        if (s_targetIdx >= s_bestReplay.inputs.size()) {
+            s_mode = SolverMode::None;
+            exportAndNotify(
+                s_bestReplay,
+                fmt::format("Shifted <cy>{}</c> actions by <cg>+{}</c> frames!\nSaved <cg>latest_clicks.gdr2</c>.", s_shiftedCount, s_totalFrames)
+            );
             return;
         }
-
-        s_currentShiftAmount = 1;
-        s_state = TestState::PushingForward;
-        s_testReplay = buildShiftedCandidate(s_bestReplay, s_targetInputIdx, s_currentShiftAmount);
+        s_shift = 1;
+        s_shiftPhase = ShiftPhase::PushingForward;
+        s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
         this->resetLevel();
     }
 
-    void postUpdate(float dt) {
-        if (s_state == TestState::Idle) {
-            PlayLayer::postUpdate(dt);
+    void handleShiftMacroStep() {
+        if (s_shiftPhase == ShiftPhase::Calibrating) {
+            if (s_won) {
+                s_targetIdx = static_cast<size_t>(-1);
+                this->nextShiftInput();
+            } else {
+                s_offset = (s_offset == 0) ? 1 : (s_offset > 0 ? -s_offset : -s_offset + 1);
+                if (std::abs(s_offset) > 10) {
+                    s_mode = SolverMode::None;
+                    FLAlertLayer::create("Sync Error", "Baseline input.gdr2 failed! Turn OFF Replay playback.", "OK")->show();
+                    return;
+                }
+                this->resetLevel();
+            }
             return;
         }
+
+        if (s_shiftPhase == ShiftPhase::PushingForward) {
+            int maxS = maxShiftFor(s_bestReplay, s_targetIdx);
+            if (s_won && s_shift < maxS) {
+                s_shift = std::min(maxS, s_shift + 2);
+                s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
+                this->resetLevel();
+                return;
+            }
+            if (s_won) {
+                s_bestReplay = s_testReplay;
+                s_totalFrames += s_shift;
+                s_shiftedCount++;
+                this->nextShiftInput();
+            } else {
+                s_shiftPhase = ShiftPhase::WalkingBackward;
+                if (--s_shift <= 0) { this->nextShiftInput(); return; }
+                s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
+                this->resetLevel();
+            }
+            return;
+        }
+
+        if (s_shiftPhase == ShiftPhase::WalkingBackward) {
+            if (s_won) {
+                s_bestReplay = s_testReplay;
+                s_totalFrames += s_shift;
+                s_shiftedCount++;
+                this->nextShiftInput();
+            } else {
+                if (--s_shift <= 0) { this->nextShiftInput(); return; }
+                s_testReplay = makeShiftCandidate(s_bestReplay, s_targetIdx, s_shift);
+                this->resetLevel();
+            }
+        }
+    }
+
+    void handleFromScratchStep() {
+        if (s_won) {
+            s_bestReplay = s_testReplay;
+            s_mode = SolverMode::None;
+            exportAndNotify(
+                s_bestReplay,
+                fmt::format("Beat level from scratch with <cg>{}</c> clicks!\nSaved <cg>latest_clicks.gdr2</c>.", s_bestReplay.inputs.size() / 2)
+            );
+            return;
+        }
+
+        if (s_scratchPhase == ScratchPhase::CoastingToDeath) {
+            // Died at s_deathFrame with zero new inputs; start searching backward from s_deathFrame - 1
+            s_lastDeathFrame = s_deathFrame;
+            s_candidateClickFrame = s_lastDeathFrame - 1;
+            s_holdIdx = 0;
+
+            if (s_candidateClickFrame <= s_lastSafeFrame) {
+                s_mode = SolverMode::None;
+                exportAndNotify(
+                    s_bestReplay,
+                    fmt::format("Stopped at frame <cy>{}</c> (unsolvable obstacle).\nPartial route saved to <cg>latest_clicks.gdr2</c>.", s_lastDeathFrame)
+                );
+                return;
+            }
+
+            s_scratchPhase = ScratchPhase::SearchingClick;
+            s_testReplay = makeScratchCandidate(s_bestReplay, s_candidateClickFrame, kHoldDurations[s_holdIdx]);
+            this->resetLevel();
+            return;
+        }
+
+        if (s_scratchPhase == ScratchPhase::SearchingClick) {
+            // Did this candidate click survive meaningfully past the old death frame (+25 frames)?
+            if (s_deathFrame > s_lastDeathFrame + 25) {
+                // Found the latest surviving click for this obstacle! Lock it in and coast to the next obstacle
+                s_bestReplay = s_testReplay;
+                s_lastSafeFrame = static_cast<int>(s_bestReplay.inputs.back().frame);
+                s_scratchPhase = ScratchPhase::CoastingToDeath;
+                this->resetLevel();
+                return;
+            }
+
+            // Try next hold duration at the same frame, or step 1 frame earlier
+            s_holdIdx++;
+            if (s_holdIdx >= kHoldDurations.size()) {
+                s_holdIdx = 0;
+                s_candidateClickFrame -= 1;
+            }
+
+            if (s_candidateClickFrame <= s_lastSafeFrame || (s_lastDeathFrame - s_candidateClickFrame) > 360) {
+                s_mode = SolverMode::None;
+                exportAndNotify(
+                    s_bestReplay,
+                    fmt::format("Stopped near frame <cy>{}</c> after <cy>{}</c> clicks.\nPartial route saved to <cg>latest_clicks.gdr2</c>.", s_lastDeathFrame, s_bestReplay.inputs.size() / 2)
+                );
+                return;
+            }
+
+            s_testReplay = makeScratchCandidate(s_bestReplay, s_candidateClickFrame, kHoldDurations[s_holdIdx]);
+            this->resetLevel();
+        }
+    }
+
+    void postUpdate(float dt) {
+        if (s_mode == SolverMode::None) { PlayLayer::postUpdate(dt); return; }
 
         float fps = s_bestReplay.framerate > 0.f ? s_bestReplay.framerate : 240.f;
         float fixedDt = 1.f / fps;
+        int effOffset = (s_mode == SolverMode::ShiftMacro) ? s_offset : 0;
 
         for (int step = 0; step < 30; ++step) {
-            int effectiveFrame = s_simFrame + s_frameOffset;
-            while (s_playbackIdx < s_testReplay.inputs.size() &&
-                   static_cast<int64_t>(s_testReplay.inputs[s_playbackIdx].frame) <= effectiveFrame) {
-                auto& inp = s_testReplay.inputs[s_playbackIdx];
+            int effFrame = s_simFrame + effOffset;
+            while (s_playIdx < s_testReplay.inputs.size() &&
+                   static_cast<int64_t>(s_testReplay.inputs[s_playIdx].frame) <= effFrame) {
+                auto& inp = s_testReplay.inputs[s_playIdx++];
                 handleButton(inp.down, inp.button, !inp.player2);
-                s_playbackIdx++;
             }
-
             PlayLayer::postUpdate(fixedDt);
             s_simFrame++;
-
-            if (s_attemptFailed || s_attemptCompleted) {
-                break;
-            }
+            if (s_died || s_won) break;
         }
 
-        if (!s_attemptFailed && !s_attemptCompleted) {
-            return;
-        }
+        if (!s_died && !s_won) return;
 
-        if (s_state == TestState::Calibrating) {
-            if (s_attemptCompleted) {
-                s_targetInputIdx = static_cast<size_t>(-1);
-                this->advanceToNextInput();
-                return;
-            } else {
-                if (s_frameOffset == 0) s_frameOffset = 1;
-                else if (s_frameOffset > 0) s_frameOffset = -s_frameOffset;
-                else s_frameOffset = -s_frameOffset + 1;
-
-                if (std::abs(s_frameOffset) > 10) {
-                    s_state = TestState::Idle;
-                    FLAlertLayer::create(
-                        "Sync Error",
-                        "Baseline input.gdr2 did not beat the level! Turn OFF Mega Hack Replay playback and match TPS.",
-                        "OK"
-                    )->show();
-                    return;
-                }
-                this->resetLevel();
-                return;
-            }
-        }
-
-        if (s_state == TestState::PushingForward) {
-            int maxShift = getMaxAllowedShift(s_bestReplay, s_targetInputIdx);
-            if (s_attemptCompleted && s_currentShiftAmount < maxShift) {
-                s_currentShiftAmount = std::min(maxShift, s_currentShiftAmount + 2);
-                s_testReplay = buildShiftedCandidate(s_bestReplay, s_targetInputIdx, s_currentShiftAmount);
-                this->resetLevel();
-                return;
-            }
-
-            if (s_attemptCompleted) {
-                s_bestReplay = s_testReplay;
-                s_totalShiftedFrames += s_currentShiftAmount;
-                s_shiftedInputsCount += 1;
-                this->advanceToNextInput();
-                return;
-            } else {
-                s_state = TestState::WalkingBackward;
-                s_currentShiftAmount -= 1;
-                if (s_currentShiftAmount <= 0) {
-                    this->advanceToNextInput();
-                    return;
-                }
-                s_testReplay = buildShiftedCandidate(s_bestReplay, s_targetInputIdx, s_currentShiftAmount);
-                this->resetLevel();
-                return;
-            }
-        }
-
-        if (s_state == TestState::WalkingBackward) {
-            if (s_attemptCompleted) {
-                s_bestReplay = s_testReplay;
-                s_totalShiftedFrames += s_currentShiftAmount;
-                s_shiftedInputsCount += 1;
-                this->advanceToNextInput();
-                return;
-            } else {
-                s_currentShiftAmount -= 1;
-                if (s_currentShiftAmount <= 0) {
-                    this->advanceToNextInput();
-                    return;
-                }
-                s_testReplay = buildShiftedCandidate(s_bestReplay, s_targetInputIdx, s_currentShiftAmount);
-                this->resetLevel();
-                return;
-            }
+        if (s_mode == SolverMode::ShiftMacro) {
+            this->handleShiftMacroStep();
+        } else if (s_mode == SolverMode::FromScratch) {
+            this->handleFromScratchStep();
         }
     }
 };
@@ -359,29 +410,21 @@ class $modify(MyPlayLayer, PlayLayer) {
 class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
+        if (s_mode != SolverMode::None) s_mode = SolverMode::None;
 
-        if (s_state != TestState::Idle) {
-            s_state = TestState::Idle;
-        }
-
-        auto winSize = CCDirector::sharedDirector()->getWinSize();
-
+        auto win = CCDirector::sharedDirector()->getWinSize();
         auto menu = CCMenu::create();
         menu->setPosition({ 0.f, 0.f });
         menu->setID("latest-clicks-menu"_spr);
         this->addChild(menu, 100);
 
-        auto spr = CircleButtonSprite::createWithSpriteFrameName(
-            "GJ_timeIcon_001.png", 1.f, CircleBaseColor::Pink, CircleBaseSize::Small
-        );
         auto btn = CCMenuItemSpriteExtra::create(
-            spr, this, menu_selector(MyPauseLayer::onOpenLatestClicks)
+            CircleButtonSprite::createWithSpriteFrameName("GJ_timeIcon_001.png", 1.f, CircleBaseColor::Pink, CircleBaseSize::Small),
+            this, menu_selector(MyPauseLayer::onOpen)
         );
-        btn->setPosition({ winSize.width - 36.f, winSize.height - 185.f });
+        btn->setPosition({ win.width - 36.f, win.height - 185.f });
         menu->addChild(btn);
     }
 
-    void onOpenLatestClicks(CCObject*) {
-        LatestClicksPopup::create()->show();
-    }
+    void onOpen(CCObject*) { LatestClicksPopup::create()->show(); }
 };
