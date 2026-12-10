@@ -24,11 +24,13 @@ static bool s_attemptFailed = false;
 static bool s_attemptCompleted = false;
 static int s_lastFrame = 0;
 
-class LatestClicksPopup : public Popup<> {
+class LatestClicksPopup : public Popup {
 protected:
     CCLabelBMFont* m_statusLabel = nullptr;
 
-    bool setup() override {
+    bool init() override {
+        if (!Popup::init(340.f, 180.f)) return false;
+
         this->setTitle("Latest Clicks Generator");
 
         auto winSize = m_mainLayer->getContentSize();
@@ -119,7 +121,7 @@ protected:
 public:
     static LatestClicksPopup* create() {
         auto ret = new LatestClicksPopup();
-        if (ret && ret->initAnchored(340.f, 180.f)) {
+        if (ret && ret->init()) {
             ret->autorelease();
             return ret;
         }
