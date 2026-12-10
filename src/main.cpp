@@ -230,8 +230,12 @@ class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
 
-        auto menu = this->getChildByID("right-button-menu");
-        if (!menu) return;
+        auto winSize = CCDirector::sharedDirector()->getWinSize();
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        menu->setID("latest-clicks-menu"_spr);
+        this->addChild(menu, 100);
 
         auto spr = CircleButtonSprite::createWithSpriteFrameName(
             "GJ_timeIcon_001.png", 1.f, CircleBaseColor::Pink, CircleBaseSize::Small
@@ -239,9 +243,8 @@ class $modify(MyPauseLayer, PauseLayer) {
         auto btn = CCMenuItemSpriteExtra::create(
             spr, this, menu_selector(MyPauseLayer::onOpenLatestClicks)
         );
-        btn->setID("latest-clicks-btn"_spr);
+        btn->setPosition({ winSize.width - 36.f, winSize.height - 185.f });
         menu->addChild(btn);
-        menu->updateLayout();
     }
 
     void onOpenLatestClicks(CCObject*) {
