@@ -15,10 +15,13 @@ endif()
 
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 
+set(GDR_HOST "https://github.com")
+set(GDR_PATH "maxnut/GDReplayFormat.git")
+
 include(FetchContent)
 FetchContent_Declare(
     gdr
-    GIT_REPOSITORY https://github.com
+    GIT_REPOSITORY "${GDR_HOST}/${GDR_PATH}"
     GIT_TAG gdr2
 )
 FetchContent_MakeAvailable(gdr)
